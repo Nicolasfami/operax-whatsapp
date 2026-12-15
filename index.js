@@ -1,4 +1,4 @@
-// INDEX v50
+// INDEX v51
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys")
 const { Boom } = require("@hapi/boom")
 const express = require("express")
@@ -71,7 +71,447 @@ async function conectar() {
       io.emit("nova_mensagem", { telefone, conteudo, nome })
     }
   })
+  iaRegistrar(sock)
 }
+
+// =====================================================================
+// IA DE ATENDIMENTO (v51)
+// Modos (tabela ia_config, id = 1):
+//   desligado  -> IA nao responde ninguem (comportamento igual a v50)
+//   teste      -> IA responde SO os telefones da lista telefones_teste
+//   automatico -> IA responde todo mundo
+// Variaveis de ambiente (Railway):
+//   ANTHROPIC_API_KEY  ou  OPENAI_API_KEY   (obrigatorio uma delas)
+//   IA_MODELO   (opcional)  IA_NOME (opcional, padrao Ana)  IA_EMPRESA (opcional)
+// Comandos para quem esta na lista de teste:  #reset  e  #status
+// =====================================================================
+const IA_PROVEDOR = process.env.ANTHROPIC_API_KEY ? "anthropic" : (process.env.OPENAI_API_KEY ? "openai" : null)
+const IA_MODELO = process.env.IA_MODELO || (IA_PROVEDOR === "anthropic" ? "claude-haiku-5-5" : "gpt-4.1-mini")
+const IA_NOME = process.env.IA_NOME || "Ana"
+const IA_EMPRESA = process.env.IA_EMPRESA || "TK Soluções"
+const IA_ESPERA_MS = 4000          // junta mensagens picadas do cliente antes de responder
+const IA_MAX_DUVIDAS = 4           // depois disso passa pro humano
+const IA_MAX_CPF_ERRADO = 3
+
+let iaCfgCache = { t: 0, modo: "desligado", testes: [] }
+const iaBuffer = {}
+const iaOcupado = new Set()
+const iaEnviadas = new Set()
+const iaUltimoEnvio = {}
+
+async function iaConfig() {
+  if (Date.now() - iaCfgCache.t < 30000) return iaCfgCache
+  try {
+    const { data } = await supabase.from("ia_config").select("*").eq("id", 1).single()
+    iaCfgCache = {
+      t: Date.now(),
+      modo: (data && data.modo) || "desligado",
+      testes: String((data && data.telefones_teste) || "").split(/[\s,;]+/).map(x => x.replace(/\D/g, "")).filter(x => x.length >= 8)
+    }
+  } catch (e) { iaCfgCache.t = Date.now() }
+  return iaCfgCache
+}
+
+function iaMesmoTelefone(a, b) {
+  a = String(a || "").replace(/\D/g, ""); b = String(b || "").replace(/\D/g, "")
+  return a.length >= 8 && b.length >= 8 && a.slice(-8) === b.slice(-8)
+}
+
+function iaDeveAtender(tel, cfg) {
+  if (!IA_PROVEDOR) return false
+  if (cfg.modo === "automatico") return true
+  if (cfg.modo === "teste") return cfg.testes.some(t => iaMesmoTelefone(t, tel))
+  return false
+}
+
+function iaTipoMidia(m) {
+  if (!m) return null
+  if (m.imageMessage) return "imagem"
+  if (m.documentMessage || m.documentWithCaptionMessage) return "documento"
+  if (m.audioMessage) return "audio"
+  if (m.videoMessage) return "video"
+  if (m.stickerMessage) return "figurinha"
+  return null
+}
+
+function iaCpfValido(cpf) {
+  cpf = String(cpf || "").replace(/\D/g, "")
+  if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false
+  let s = 0
+  for (let i = 0; i < 9; i++) s += parseInt(cpf[i]) * (10 - i)
+  let d1 = (s * 10) % 11; if (d1 === 10) d1 = 0
+  if (d1 !== parseInt(cpf[9])) return false
+  s = 0
+  for (let i = 0; i < 10; i++) s += parseInt(cpf[i]) * (11 - i)
+  let d2 = (s * 10) % 11; if (d2 === 10) d2 = 0
+  return d2 === parseInt(cpf[10])
+}
+
+function iaAcharCpf(texto) {
+  const m = String(texto || "").match(/\d{3}\.?\d{3}\.?\d{3}-?\d{2}/)
+  return m ? m[0].replace(/\D/g, "") : null
+}
+
+function iaProdutoDoTexto(texto) {
+  const t = String(texto || "").toLowerCase()
+  if (/inss|aposentad|pensionist|benef[ií]cio/.test(t)) return "INSS"
+  if (/\bclt\b|carteira assinada|trabalhador/.test(t)) return "CLT"
+  return null
+}
+
+function iaReais(v) {
+  return "R$ " + Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+// ---------------------------------------------------------------------
+// SIMULACAO DE TESTE (valores FALSOS). Trocar pela API do Qualibank.
+// ---------------------------------------------------------------------
+async function iaSimular(produto, cpf) {
+  const seed = String(cpf).split("").reduce((a, c) => a + parseInt(c), 0)
+  if (produto === "CLT") {
+    const valor = 1500 + (seed * 97) % 6000
+    const prazo = 24
+    return { teste: true, produto: "CLT", banco: "Banco Simulado", valor, prazo, parcela: Math.round(valor * 0.062 * 100) / 100 }
+  }
+  return { teste: true, produto: "INSS", banco: "Banco Simulado", parcela: 150 + (seed * 7) % 300 + 0.14, troco: 400 + (seed * 53) % 2500 + 0.2 }
+}
+
+function iaTextoOferta(nomeCliente, of) {
+  const nome = (nomeCliente || "").split(" ")[0]
+  let t = (nome ? nome + ", " : "") + "boa notícia! Encontrei uma condição pra você 👇\n\n"
+  if (of.produto === "CLT") {
+    t += "*Consignado CLT*\nBanco: " + of.banco + "\nValor liberado: *" + iaReais(of.valor) + "*\nParcela: " + iaReais(of.parcela) + " em " + of.prazo + "x, descontada direto do salário"
+  } else {
+    t += "*Portabilidade com troco*\nBanco: " + of.banco + "\nParcela: " + iaReais(of.parcela) + " (a mesma de hoje)\nTroco estimado: *" + iaReais(of.troco) + "* na sua conta"
+  }
+  t += "\n\nO valor final quem confirma é o banco."
+  if (of.teste) t += "\n\n⚠️ _simulação de teste_"
+  return t
+}
+
+const IA_OPCOES_OFERTA = "Quer seguir? Responda *1* pra seguir com a proposta ou *2* se tiver alguma dúvida."
+
+// ---------------------------------------------------------------------
+// Chamada da IA (Claude ou OpenAI) - so escreve fala e classifica intencao
+// ---------------------------------------------------------------------
+async function iaLLM(system, user) {
+  if (IA_PROVEDOR === "anthropic") {
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: IA_MODELO, max_tokens: 700, temperature: 0.4, system, messages: [{ role: "user", content: user }] })
+    })
+    const d = await r.json()
+    if (!r.ok) throw new Error("Anthropic " + r.status + ": " + JSON.stringify(d).slice(0, 300))
+    return (d.content || []).map(c => c.text || "").join("")
+  }
+  const r = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + process.env.OPENAI_API_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ model: IA_MODELO, temperature: 0.4, response_format: { type: "json_object" }, messages: [{ role: "system", content: system }, { role: "user", content: user }] })
+  })
+  const d = await r.json()
+  if (!r.ok) throw new Error("OpenAI " + r.status + ": " + JSON.stringify(d).slice(0, 300))
+  return (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || ""
+}
+
+function iaObjetivoEtapa(etapa, dados) {
+  if (etapa === "inicio") {
+    if (!dados.produto) return "Cumprimente de forma curta e descubra se o cliente é aposentado/pensionista do INSS ou trabalhador de carteira assinada (CLT). Ainda NÃO peça o CPF."
+    return "Cumprimente de forma curta, diga que vai montar uma simulação gratuita e sem compromisso e peça os 11 números do CPF."
+  }
+  if (etapa === "aguardando_cpf") return "Você está esperando o CPF do cliente para simular. Responda a dúvida dele se houver (sem inventar valores) e peça o CPF de novo, com gentileza."
+  if (etapa === "oferta") return "O cliente já recebeu a proposta (dados abaixo). Responda dúvidas e objeções com base SÓ nesses dados e nas regras gerais. Termine lembrando que ele pode responder 1 para seguir. Se ele disser 1, sim, quero, pode seguir: intencao = aceitar. Se disser 2 sem explicar: pergunte qual é a dúvida."
+  if (etapa === "documento") return "O cliente aceitou a proposta. Peça uma foto do documento com foto (RG frente e verso ou CNH). Se ele disser que está sem o documento agora, diga que tudo bem e que ele pode mandar quando puder."
+  return "Responda de forma curta e educada."
+}
+
+function iaSystemPrompt(etapa, dados) {
+  return [
+    "Você é " + IA_NOME + ", atendente da " + IA_EMPRESA + " no WhatsApp. A empresa é correspondente bancário e trabalha com crédito consignado (portabilidade e refinanciamento INSS, e consignado CLT).",
+    "",
+    "REGRAS:",
+    "- Escreva como gente: mensagens curtas, linguagem simples, no máximo 1 emoji por mensagem. Nada de textão.",
+    "- NUNCA invente valores, taxas, parcelas, prazos ou nomes de banco. Os números só vêm do sistema (campo OFERTA abaixo). Se não souber, diga que um especialista confirma.",
+    "- Nunca peça senha, código de verificação, dados de cartão ou conta.",
+    "- Nunca prometa aprovação garantida. Não pressione o cliente.",
+    "- Se o cliente pedir para falar com uma pessoa/atendente/humano: intencao = pedir_humano.",
+    "- Se pedir para parar de receber mensagens, disser que não quer mais contato, ou xingar: intencao = nao_perturbe.",
+    "- Se o cliente não tiver interesse: intencao = recusar (agradeça e encerre com educação).",
+    "",
+    "ETAPA ATUAL: " + etapa,
+    "OBJETIVO DESTA ETAPA: " + iaObjetivoEtapa(etapa, dados),
+    "PRODUTO: " + (dados.produto || "ainda não identificado"),
+    "OFERTA: " + (dados.oferta ? JSON.stringify(dados.oferta) : "nenhuma ainda"),
+    "",
+    "Responda SOMENTE com um JSON válido, sem texto fora dele, neste formato:",
+    '{"intencao":"saudacao|informar_produto|informar_cpf|aceitar|duvida|recusar|pedir_humano|nao_perturbe|outro","produto":"INSS|CLT|null","mensagens":["mensagem 1","mensagem 2 (opcional)"]}',
+    "No campo mensagens coloque de 1 a 2 mensagens curtas para mandar ao cliente."
+  ].join("\n")
+}
+
+function iaParseJson(txt) {
+  const i = txt.indexOf("{"), f = txt.lastIndexOf("}")
+  if (i < 0 || f < i) throw new Error("IA nao devolveu JSON: " + txt.slice(0, 200))
+  const j = JSON.parse(txt.slice(i, f + 1))
+  if (!Array.isArray(j.mensagens)) j.mensagens = j.mensagens ? [String(j.mensagens)] : []
+  j.mensagens = j.mensagens.map(m => String(m || "").trim()).filter(Boolean).slice(0, 2)
+  return j
+}
+
+async function iaHistorico(tel) {
+  try {
+    const { data } = await supabase.from("whatsapp_mensagens").select("conteudo,de_mim,timestamp").eq("telefone", tel).order("timestamp", { ascending: false }).limit(14)
+    return (data || []).reverse().map(m => (m.de_mim ? "Atendente: " : "Cliente: ") + m.conteudo).join("\n")
+  } catch (e) { return "" }
+}
+
+// ---------------------------------------------------------------------
+// Envio com cara de gente (digitando... + pausa) e gravacao no Supabase
+// ---------------------------------------------------------------------
+async function iaSalvarEnvio(tel, txt) {
+  const reg = { telefone: tel, conteudo: txt, de_mim: true, timestamp: new Date().toISOString() }
+  const r = await supabase.from("whatsapp_mensagens").insert(Object.assign({ origem: "ia" }, reg))
+  if (r.error) await supabase.from("whatsapp_mensagens").insert(reg)
+  await supabase.from("whatsapp_conversas").update({ ultimo_msg: txt, ultima_atualizacao: new Date().toISOString() }).eq("telefone", tel)
+  io.emit("nova_mensagem", { telefone: tel, conteudo: txt, nome: IA_NOME + " (IA)" })
+}
+
+async function iaEnviar(jid, tel, textos) {
+  for (const txt of textos) {
+    if (!txt || !sock || !connected) continue
+    try {
+      await sock.sendPresenceUpdate("composing", jid)
+      await new Promise(r => setTimeout(r, Math.min(1200 + txt.length * 25, 5000)))
+      iaUltimoEnvio[tel] = Date.now()
+      const enviada = await sock.sendMessage(jid, { text: txt })
+      if (enviada && enviada.key && enviada.key.id) iaEnviadas.add(enviada.key.id)
+      await sock.sendPresenceUpdate("paused", jid)
+      await iaSalvarEnvio(tel, txt)
+    } catch (e) { console.error("IA erro ao enviar:", e.message) }
+  }
+}
+
+async function iaSalvarEstado(tel, etapa, dados, pausada) {
+  const upd = { ia_etapa: etapa, ia_dados: dados }
+  if (typeof pausada === "boolean") upd.ia_pausada = pausada
+  const { error } = await supabase.from("whatsapp_conversas").update(upd).eq("telefone", tel)
+  if (error) console.error("IA erro salvar estado (rodou o SQL da v51?):", error.message)
+}
+
+async function iaTransferir(jid, tel, dados, motivo) {
+  dados.motivo_transbordo = motivo
+  await iaEnviar(jid, tel, ["Vou te passar pra um dos nossos especialistas, ele continua com você aqui mesmo 😊"])
+  await iaSalvarEstado(tel, "humano", dados, true)
+  try {
+    const { data: c } = await supabase.from("whatsapp_conversas").select("nao_lidas").eq("telefone", tel).single()
+    await supabase.from("whatsapp_conversas").update({ nao_lidas: ((c && c.nao_lidas) || 0) + 1, ultima_atualizacao: new Date().toISOString() }).eq("telefone", tel)
+  } catch (e) {}
+  io.emit("ia_transbordo", { telefone: tel, motivo })
+  console.log("IA -> humano", tel, motivo)
+}
+
+// ---------------------------------------------------------------------
+// Fluxo principal (as regras ficam aqui no codigo; a IA so fala)
+// ---------------------------------------------------------------------
+async function iaProcessar(tel, b) {
+  const cfg = await iaConfig()
+  if (!iaDeveAtender(tel, cfg)) return
+  const jid = b.jid
+  const texto = b.textos.join("\n").trim()
+
+  if (/^#reset\b/i.test(texto)) {
+    await iaSalvarEstado(tel, "inicio", {}, false)
+    await iaEnviar(jid, tel, ["🔄 IA reiniciada pra este número. Pode mandar mensagem como se fosse um cliente novo."])
+    return
+  }
+
+  const { data: conv } = await supabase.from("whatsapp_conversas").select("nome,ia_etapa,ia_dados,ia_pausada").eq("telefone", tel).single()
+  let etapa = (conv && conv.ia_etapa) || "inicio"
+  const dados = (conv && conv.ia_dados) || {}
+
+  if (/^#status\b/i.test(texto)) {
+    await iaEnviar(jid, tel, ["Etapa: " + etapa + "\nPausada: " + (!!(conv && conv.ia_pausada)) + "\nModo: " + cfg.modo + "\nDados: " + JSON.stringify(dados)])
+    return
+  }
+
+  if (conv && conv.ia_pausada) return
+  if (etapa === "humano" || etapa === "encerrado") return
+
+  const nomeCliente = (conv && conv.nome) || b.nome || ""
+  if (!dados.produto) dados.produto = iaProdutoDoTexto(texto)
+
+  // Midia
+  if (b.midias.length && !texto) {
+    if (etapa === "documento" && (b.midias.includes("imagem") || b.midias.includes("documento"))) {
+      await iaEnviar(jid, tel, ["Recebi seu documento! ✅"])
+      return iaTransferir(jid, tel, dados, "documento recebido - finalizar cadastro")
+    }
+    if (b.midias.includes("audio")) {
+      return iaEnviar(jid, tel, ["Por enquanto não consigo ouvir áudio por aqui 🙏 Consegue me mandar por escrito?"])
+    }
+  }
+  if (etapa === "documento" && (b.midias.includes("imagem") || b.midias.includes("documento"))) {
+    await iaEnviar(jid, tel, ["Recebi seu documento! ✅"])
+    return iaTransferir(jid, tel, dados, "documento recebido - finalizar cadastro")
+  }
+
+  // Atalhos sem IA
+  if (etapa === "oferta" && /^\s*1\s*$/.test(texto)) {
+    await iaSalvarEstado(tel, "documento", dados)
+    return iaEnviar(jid, tel, ["Ótimo! 🙌", "Pra seguir, me manda uma foto do seu documento com foto: RG (frente e verso) ou CNH."])
+  }
+
+  // CPF (vale em qualquer etapa antes da oferta)
+  const cpf = iaAcharCpf(texto)
+  if ((etapa === "inicio" || etapa === "aguardando_cpf") && cpf) {
+    if (!iaCpfValido(cpf)) {
+      dados.cpf_errado = (dados.cpf_errado || 0) + 1
+      if (dados.cpf_errado >= IA_MAX_CPF_ERRADO) return iaTransferir(jid, tel, dados, "CPF invalido " + IA_MAX_CPF_ERRADO + "x")
+      await iaSalvarEstado(tel, "aguardando_cpf", dados)
+      return iaEnviar(jid, tel, ["Hmm, esse CPF não bateu aqui 🤔 Confere os 11 números pra mim?"])
+    }
+    dados.cpf = cpf
+    if (!dados.produto) {
+      await iaSalvarEstado(tel, "inicio", dados)
+      return iaEnviar(jid, tel, ["Anotado! Só me confirma: você é aposentado(a)/pensionista do INSS ou trabalha de carteira assinada (CLT)?"])
+    }
+    return iaFazerOferta(jid, tel, nomeCliente, dados, cfg)
+  }
+
+  // IA classifica e escreve
+  let r
+  try {
+    const historico = await iaHistorico(tel)
+    const user = "HISTÓRICO DA CONVERSA:\n" + (historico || "(vazio)") + "\n\nÚLTIMA MENSAGEM DO CLIENTE:\n" + (texto || "[" + b.midias.join(", ") + "]")
+    r = iaParseJson(await iaLLM(iaSystemPrompt(etapa, dados), user))
+  } catch (e) {
+    console.error("IA erro LLM:", e.message)
+    return iaTransferir(jid, tel, dados, "erro da IA: " + e.message.slice(0, 120))
+  }
+
+  if (!dados.produto && (r.produto === "INSS" || r.produto === "CLT")) dados.produto = r.produto
+
+  if (r.intencao === "nao_perturbe") {
+    dados.resultado = "Pediu para não receber mensagens"
+    await iaEnviar(jid, tel, ["Tudo bem, não vou mais te mandar mensagens. Se precisar, é só chamar aqui. 🙏"])
+    return iaSalvarEstado(tel, "encerrado", dados, true)
+  }
+  if (r.intencao === "pedir_humano") return iaTransferir(jid, tel, dados, "cliente pediu atendente")
+  if (r.intencao === "recusar" && etapa !== "inicio") {
+    dados.resultado = "Sem interesse"
+    await iaEnviar(jid, tel, r.mensagens.length ? r.mensagens : ["Sem problemas! Se mudar de ideia, é só me chamar aqui. 😊"])
+    return iaSalvarEstado(tel, "encerrado", dados, true)
+  }
+
+  // CPF ja guardado e produto acabou de ser identificado
+  if (etapa === "inicio" && dados.cpf && dados.produto) return iaFazerOferta(jid, tel, nomeCliente, dados, cfg)
+
+  if (etapa === "oferta") {
+    if (r.intencao === "aceitar") {
+      await iaSalvarEstado(tel, "documento", dados)
+      return iaEnviar(jid, tel, ["Ótimo! 🙌", "Pra seguir, me manda uma foto do seu documento com foto: RG (frente e verso) ou CNH."])
+    }
+    dados.duvidas = (dados.duvidas || 0) + 1
+    if (dados.duvidas >= IA_MAX_DUVIDAS) return iaTransferir(jid, tel, dados, "muitas duvidas na oferta")
+  }
+
+  if (etapa === "inicio" && dados.produto) etapa = "aguardando_cpf"
+  await iaSalvarEstado(tel, etapa, dados)
+  if (r.mensagens.length) await iaEnviar(jid, tel, r.mensagens)
+}
+
+async function iaFazerOferta(jid, tel, nomeCliente, dados, cfg) {
+  await iaEnviar(jid, tel, ["Perfeito, já estou consultando aqui... ⏳"])
+  let of
+  try { of = await iaSimular(dados.produto, dados.cpf) } catch (e) {
+    return iaTransferir(jid, tel, dados, "erro na simulacao: " + e.message.slice(0, 120))
+  }
+  if (!of) {
+    dados.resultado = "Sem oportunidade"
+    return iaTransferir(jid, tel, dados, "simulacao sem oportunidade")
+  }
+  if (of.teste && cfg.modo === "automatico") {
+    // seguranca: nunca mostrar valor falso pra cliente de verdade
+    return iaTransferir(jid, tel, dados, "simulacao real ainda nao ligada (so teste)")
+  }
+  dados.oferta = of
+  await iaSalvarEstado(tel, "oferta", dados)
+  await iaEnviar(jid, tel, [iaTextoOferta(nomeCliente, of), IA_OPCOES_OFERTA])
+}
+
+// ---------------------------------------------------------------------
+// Ganchos no Baileys
+// ---------------------------------------------------------------------
+async function iaPausarPorHumano(telOuJid) {
+  try {
+    const tel = String(telOuJid || "").replace(/@.*$/, "").replace(/\D/g, "")
+    if (!tel) return
+    await supabase.from("whatsapp_conversas").update({ ia_pausada: true }).eq("telefone", tel)
+  } catch (e) {}
+}
+
+function iaRegistrar(s) {
+  s.ev.on("messages.upsert", async ({ messages, type }) => {
+    for (const msg of messages) {
+      try {
+        const jid = msg.key && msg.key.remoteJid
+        if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast" || !msg.message) continue
+        const tel = jid.replace("@s.whatsapp.net", "").replace(/@.*$/, "")
+        const ts = Number(msg.messageTimestamp || 0) * 1000
+        if (ts && Date.now() - ts > 120000) continue // ignora historico antigo ao reconectar
+
+        // Alguem da equipe respondeu pelo celular/painel -> IA se cala nessa conversa
+        if (msg.key.fromMe) {
+          if (iaEnviadas.has(msg.key.id)) continue
+          if (iaUltimoEnvio[tel] && Date.now() - iaUltimoEnvio[tel] < 8000) continue
+          if (iaTipoMidia(msg.message) || msg.message.conversation || msg.message.extendedTextMessage) await iaPausarPorHumano(tel)
+          continue
+        }
+        if (type !== "notify") continue
+
+        const cfg = await iaConfig()
+        if (!iaDeveAtender(tel, cfg)) continue
+
+        const m = msg.message
+        const texto = m.conversation || (m.extendedTextMessage && m.extendedTextMessage.text) || (m.imageMessage && m.imageMessage.caption) || ""
+        const midia = iaTipoMidia(m)
+        const bf = iaBuffer[tel] || (iaBuffer[tel] = { jid, nome: msg.pushName || "", textos: [], midias: [], timer: null })
+        if (texto) bf.textos.push(texto)
+        if (midia) bf.midias.push(midia)
+        clearTimeout(bf.timer)
+        const disparar = () => {
+          if (iaOcupado.has(tel)) { bf.timer = setTimeout(disparar, 2000); return }
+          delete iaBuffer[tel]
+          iaOcupado.add(tel)
+          iaProcessar(tel, bf).catch(e => console.error("IA erro:", e.message)).finally(() => iaOcupado.delete(tel))
+        }
+        bf.timer = setTimeout(disparar, IA_ESPERA_MS)
+      } catch (e) { console.error("IA erro upsert:", e.message) }
+    }
+  })
+  console.log("IA de atendimento:", IA_PROVEDOR ? IA_PROVEDOR + " / " + IA_MODELO : "DESLIGADA (sem chave de API)")
+}
+
+app.get("/ia/status", async (req, res) => {
+  const cfg = await iaConfig()
+  res.json({ provedor: IA_PROVEDOR, modelo: IA_MODELO, modo: cfg.modo, telefones_teste: cfg.testes.length })
+})
+
+app.post("/ia/retomar", async (req, res) => {
+  const tel = String((req.body && req.body.telefone) || "").replace(/\D/g, "")
+  if (!tel) return res.status(400).json({ error: "telefone obrigatorio" })
+  const { error } = await supabase.from("whatsapp_conversas").update({ ia_pausada: false }).eq("telefone", tel)
+  res.json(error ? { error: error.message } : { ok: true })
+})
+
+app.post("/ia/pausar", async (req, res) => {
+  const tel = String((req.body && req.body.telefone) || "").replace(/\D/g, "")
+  if (!tel) return res.status(400).json({ error: "telefone obrigatorio" })
+  await iaPausarPorHumano(tel)
+  res.json({ ok: true })
+})
+// ======================= FIM IA DE ATENDIMENTO =======================
 
 app.get("/status", (req, res) => res.json({ connected, status: connected ? "connected" : "disconnected", has_qr: !!qrCode }))
 
@@ -81,6 +521,7 @@ app.post("/send", async (req, res) => {
   try {
     const jid = to.includes("@") ? to : `${to.replace(/\D/g, "")}@s.whatsapp.net`
     await sock.sendMessage(jid, { text: message })
+    iaPausarPorHumano(jid)
     res.json({ ok: true })
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
