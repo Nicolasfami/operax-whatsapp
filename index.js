@@ -26,6 +26,14 @@ app.use((req, res, next) => {
 const OPERAX_KEY = process.env.OPERAX_KEY || ""
 const EDGE_URL = process.env.EDGE_URL || "https://ynxpowhzhnwqazdxshch.supabase.co/functions/v1/whatsapp"
 const AUTH_FOLDER = "./auth_info" // volume do Railway montado em /app/auth_info
+function limparSessao() {
+  // o volume do Railway fica montado NESSA pasta: nao da pra apagar a pasta, so o que tem dentro
+  try {
+    if (!fs.existsSync(AUTH_FOLDER)) return
+    for (const f of fs.readdirSync(AUTH_FOLDER)) fs.rmSync(AUTH_FOLDER + "/" + f, { recursive: true, force: true })
+    console.log("Sessao apagada:", fs.readdirSync(AUTH_FOLDER).length, "arquivos restantes")
+  } catch (e) { console.log("Erro ao apagar sessao:", e.message) }
+}
 let sock = null, qrCode = null, pairingCode = null, connected = false, qrReady = false, meuNumero = null
 const enviadasPorMim = new Set() // ids das msgs que o Atendimento mandou (pra nao duplicar)
 
@@ -91,7 +99,7 @@ async function conectar() {
       const deslogado = (lastDisconnect?.error instanceof Boom) && lastDisconnect.error.output?.statusCode === DisconnectReason.loggedOut
       if (deslogado) {
         console.log("Deslogado do WhatsApp — apagando sessao pra gerar QR novo")
-        try { fs.rmSync(AUTH_FOLDER, { recursive: true, force: true }) } catch (e) {}
+        limparSessao()
       }
       setTimeout(() => conectar(), 3000)
     }
@@ -167,7 +175,7 @@ app.post("/request-pairing", exigeChave, async (req, res) => {
 app.post("/logout", exigeChave, async (req, res) => {
   try {
     try { if (sock && connected) await sock.logout() } catch (e) {}
-    if (fs.existsSync(AUTH_FOLDER)) fs.rmSync(AUTH_FOLDER, { recursive: true, force: true })
+    limparSessao()
     connected = false; qrReady = false; qrCode = null; pairingCode = null; meuNumero = null
     res.json({ ok: true })
     setTimeout(() => conectar(), 2000)
