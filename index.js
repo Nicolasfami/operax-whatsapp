@@ -82,6 +82,29 @@ function lerMensagem(m) {
 }
 
 // telefone real (versoes novas do WhatsApp podem mandar @lid no remoteJid)
+// ultimo JID de cada cliente (pode ser @lid): responder no mesmo JID evita "bad-request"
+const jidPorTel = new Map()
+function variantesBR(num) { // celular BR com e sem o 9
+  const v = [num]
+  if (/^55\d{2}9\d{8}$/.test(num)) v.push(num.slice(0, 4) + num.slice(5))
+  else if (/^55\d{2}\d{8}$/.test(num)) v.push(num.slice(0, 4) + "9" + num.slice(4))
+  return v
+}
+async function jidsPara(to) {
+  if (String(to).includes("@")) return [String(to)]
+  const num = String(to).replace(/\D/g, "")
+  const lista = []
+  for (const n of variantesBR(num)) if (jidPorTel.get(n)) lista.push(jidPorTel.get(n))
+  try { // pergunta ao WhatsApp qual e o JID certo desse numero
+    for (const n of variantesBR(num)) {
+      const r = await sock.onWhatsApp(n)
+      for (const x of r || []) if (x?.exists && x.jid) lista.push(x.jid)
+    }
+  } catch (e) { console.error("onWhatsApp:", e.message) }
+  for (const n of variantesBR(num)) lista.push(`${n}@s.whatsapp.net`)
+  return [...new Set(lista)]
+}
+
 function telefoneDa(msg) {
   const k = msg.key || {}
   const jid = [k.remoteJid, k.remoteJidAlt, k.senderPn, k.participantPn].find(j => j && j.endsWith("@s.whatsapp.net"))
@@ -120,6 +143,7 @@ async function conectar() {
         if (ts && Date.now() - ts > 120000) continue // ignora historico antigo ao reconectar
         const tel = telefoneDa(msg)
         if (!tel) continue
+        if (!msg.key.fromMe) jidPorTel.set(tel, jid)
         const { tipo, texto } = lerMensagem(msg.message)
         if (tipo === "outro" || (tipo === "text" && !texto)) continue
         if (msg.key.fromMe) {
@@ -137,7 +161,7 @@ async function conectar() {
 }
 
 // ================= ROTAS (o Atendimento chama, com x-operax-key) =================
-app.get("/", (req, res) => res.json({ ok: true, servico: "operax-whatsapp v51", connected }))
+app.get("/", (req, res) => res.json({ ok: true, servico: "operax-whatsapp v52", connected }))
 
 app.get("/status", exigeChave, (req, res) =>
   res.json({ connected, status: connected ? "connected" : (qrCode ? "aguardando_qr" : "iniciando"), has_qr: !!qrCode, numero: meuNumero }))
@@ -148,12 +172,15 @@ app.post("/send", exigeChave, async (req, res) => {
   const { to, message } = req.body || {}
   if (!sock || !connected) return res.status(503).json({ error: "WhatsApp QR desconectado" })
   if (!to || !message) return res.status(400).json({ error: "to e message obrigatorios" })
-  try {
-    const jid = to.includes("@") ? to : `${String(to).replace(/\D/g, "")}@s.whatsapp.net`
-    const r = await sock.sendMessage(jid, { text: String(message) })
-    if (r?.key?.id) { enviadasPorMim.add(r.key.id); setTimeout(() => enviadasPorMim.delete(r.key.id), 120000) }
-    res.json({ ok: true, id: r?.key?.id || null })
-  } catch (e) { res.status(500).json({ error: e.message }) }
+  const tentativas = []
+  for (const jid of await jidsPara(to)) {
+    try {
+      const r = await sock.sendMessage(jid, { text: String(message) })
+      if (r?.key?.id) { enviadasPorMim.add(r.key.id); setTimeout(() => enviadasPorMim.delete(r.key.id), 120000) }
+      return res.json({ ok: true, id: r?.key?.id || null, jid })
+    } catch (e) { tentativas.push(`${jid}: ${e.message}`); console.error("send", jid, e.message) }
+  }
+  res.status(500).json({ error: "nao enviou — " + tentativas.join(" | ") })
 })
 
 app.post("/request-pairing", exigeChave, async (req, res) => {
