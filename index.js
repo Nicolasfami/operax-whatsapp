@@ -5,7 +5,7 @@
 // Variaveis no Railway (Variables):
 //   OPERAX_KEY   -> o MESMO texto do OPERAX_KEY do Supabase (obrigatorio)
 //   EDGE_URL     -> opcional (padrao: https://ynxpowhzhnwqazdxshch.supabase.co/functions/v1/whatsapp)
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys")
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = require("@whiskeysockets/baileys")
 const { Boom } = require("@hapi/boom")
 const express = require("express")
 const http = require("http")
@@ -70,7 +70,8 @@ function lerMensagem(m) {
   if (m.videoMessage) return { tipo: "video", texto: "🎬 Vídeo" + (m.videoMessage.caption ? ": " + m.videoMessage.caption : "") }
   if (m.audioMessage) return { tipo: "audio", texto: "🎤 Áudio" }
   if (m.documentMessage) return { tipo: "document", texto: "📄 " + (m.documentMessage.fileName || "Documento") }
-  if (m.documentWithCaptionMessage) return { tipo: "document", texto: "📄 Documento" }
+  if (m.documentWithCaptionMessage) { const dm = m.documentWithCaptionMessage.message?.documentMessage || {}
+    return { tipo: "document", texto: "📄 " + (dm.fileName || "Documento") + (dm.caption ? ": " + dm.caption : "") } }
   if (m.stickerMessage) return { tipo: "sticker", texto: "🙂 Figurinha" }
   if (m.locationMessage) return { tipo: "location", texto: "📍 Localização" }
   if (m.contactMessage || m.contactsArrayMessage) return { tipo: "contacts", texto: "👤 Contato compartilhado" }
@@ -153,7 +154,18 @@ async function conectar() {
           continue
         }
         if (type !== "notify") continue
-        await repassar({ telefone: tel, nome: msg.pushName || "", texto, tipo, id: msg.key.id })
+        // documento/foto (ex.: extrato do INSS): baixa e manda junto pra IA ler
+        let midia = null
+        if (tipo === "document" || tipo === "image") {
+          try {
+            const buf = await downloadMediaMessage(msg, "buffer", {}, { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage })
+            const m = msg.message.documentMessage || msg.message.documentWithCaptionMessage?.message?.documentMessage || msg.message.imageMessage
+              || msg.message.ephemeralMessage?.message?.documentMessage || msg.message.ephemeralMessage?.message?.imageMessage || {}
+            if (buf && buf.length <= 12 * 1024 * 1024)
+              midia = { base64: buf.toString("base64"), mimetype: m.mimetype || (tipo === "image" ? "image/jpeg" : "application/pdf"), nome: m.fileName || null }
+          } catch (e) { console.error("download midia:", e.message) }
+        }
+        await repassar({ telefone: tel, nome: msg.pushName || "", texto, tipo, id: msg.key.id, midia })
         io.emit("nova_mensagem", { telefone: tel })
       } catch (e) { console.error("Erro na mensagem:", e.message) }
     }
@@ -161,7 +173,7 @@ async function conectar() {
 }
 
 // ================= ROTAS (o Atendimento chama, com x-operax-key) =================
-app.get("/", (req, res) => res.json({ ok: true, servico: "operax-whatsapp v53", connected }))
+app.get("/", (req, res) => res.json({ ok: true, servico: "operax-whatsapp v54", connected }))
 
 app.get("/status", exigeChave, (req, res) =>
   res.json({ connected, status: connected ? "connected" : (qrCode ? "aguardando_qr" : "iniciando"), has_qr: !!qrCode, numero: meuNumero }))
