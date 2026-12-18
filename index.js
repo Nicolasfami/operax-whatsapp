@@ -161,7 +161,7 @@ async function conectar() {
 }
 
 // ================= ROTAS (o Atendimento chama, com x-operax-key) =================
-app.get("/", (req, res) => res.json({ ok: true, servico: "operax-whatsapp v52", connected }))
+app.get("/", (req, res) => res.json({ ok: true, servico: "operax-whatsapp v53", connected }))
 
 app.get("/status", exigeChave, (req, res) =>
   res.json({ connected, status: connected ? "connected" : (qrCode ? "aguardando_qr" : "iniciando"), has_qr: !!qrCode, numero: meuNumero }))
@@ -179,6 +179,26 @@ app.post("/send", exigeChave, async (req, res) => {
       if (r?.key?.id) { enviadasPorMim.add(r.key.id); setTimeout(() => enviadasPorMim.delete(r.key.id), 120000) }
       return res.json({ ok: true, id: r?.key?.id || null, jid })
     } catch (e) { tentativas.push(`${jid}: ${e.message}`); console.error("send", jid, e.message) }
+  }
+  res.status(500).json({ error: "nao enviou — " + tentativas.join(" | ") })
+})
+
+// envia video/imagem/documento por URL publica (videos da Atendente IA ficam no Supabase Storage)
+app.post("/send-media", exigeChave, async (req, res) => {
+  const { to, url, caption, tipo, fileName } = req.body || {}
+  if (!sock || !connected) return res.status(503).json({ error: "WhatsApp QR desconectado" })
+  if (!to || !url) return res.status(400).json({ error: "to e url obrigatorios" })
+  const t = tipo || "video"
+  const conteudo = t === "image" ? { image: { url }, caption: caption || undefined }
+    : t === "document" ? { document: { url }, fileName: fileName || "arquivo.pdf", mimetype: "application/pdf", caption: caption || undefined }
+    : { video: { url }, caption: caption || undefined, mimetype: "video/mp4" }
+  const tentativas = []
+  for (const jid of await jidsPara(to)) {
+    try {
+      const r = await sock.sendMessage(jid, conteudo)
+      if (r?.key?.id) { enviadasPorMim.add(r.key.id); setTimeout(() => enviadasPorMim.delete(r.key.id), 120000) }
+      return res.json({ ok: true, id: r?.key?.id || null, jid })
+    } catch (e) { tentativas.push(`${jid}: ${e.message}`); console.error("send-media", jid, e.message) }
   }
   res.status(500).json({ error: "nao enviou — " + tentativas.join(" | ") })
 })
